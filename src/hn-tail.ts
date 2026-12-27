@@ -7,6 +7,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./do";
 import { storyRow, withVectors } from "./apps/hn";
+import { tailDelayMs } from "./page-cache";
 
 const API = "https://hacker-news.firebaseio.com/v0";
 const PER_TICK = 300;
@@ -70,18 +71,22 @@ export class HnTail extends DurableObject<Env> {
 
   async status() {
     const kv = this.ctx.storage.kv;
-    return { last: kv.get("last"), lastRun: kv.get("lastRun"), lastFront: kv.get("lastFront"), written: kv.get("written") ?? 0, error: kv.get("error") ?? null };
+    return { last: kv.get("last"), lastRun: kv.get("lastRun"), lastFront: kv.get("lastFront"), written: kv.get("written") ?? 0, error: kv.get("error") ?? null, fails: kv.get("fails") ?? 0 };
   }
 
   async alarm() {
+    let fails = 0;
     try {
       await this.tick();
       this.ctx.storage.kv.delete("error");
     } catch (e) {
+      fails = (this.ctx.storage.kv.get<number>("fails") ?? 0) + 1;
       this.ctx.storage.kv.put("error", `${new Date().toISOString()} ${String((e as Error).message ?? e)}`);
     }
     this.ctx.storage.kv.put("lastRun", Date.now());
-    await this.ctx.storage.setAlarm(Date.now() + 10_000);
+    this.ctx.storage.kv.put("fails", fails);
+    // (`kick` leaves an alarm that's still ahead alone, so the cron doesn't cut the wait short.)
+    await this.ctx.storage.setAlarm(Date.now() + tailDelayMs(fails));
   }
 
   private async query(ast: unknown): Promise<Row[]> {
