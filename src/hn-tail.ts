@@ -12,6 +12,8 @@ import { tailDelayMs } from "./page-cache";
 const API = "https://hacker-news.firebaseio.com/v0";
 const PER_TICK = 300;
 const FRONT = 90;
+/** Catch up on up to about two weeks of items (at 300 a tick); further behind, skip to now. */
+const MAX_BEHIND = 250_000;
 
 type Item = { id: number; type: string; by?: string; time: number; title?: string; url?: string; text?: string; score?: number; parent?: number; dead?: boolean; deleted?: boolean };
 type Row = Record<string, any>;
@@ -108,7 +110,7 @@ export class HnTail extends DurableObject<Env> {
     const kv = this.ctx.storage.kv;
     let last = kv.get<number>("last") ?? (await this.newestId());
     const max = await getJson<number>("maxitem.json");
-    if (max && max - last > 100_000) {
+    if (max && max - last > MAX_BEHIND) {
       // The base is far behind (an old or partial dump): start from the present instead.
       last = max - 1000;
     }

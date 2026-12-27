@@ -787,10 +787,11 @@ export class DbObject extends DurableObject<Env> {
 
   // ---------------------------------------------------------------- folding (core/src/fold.rs)
 
-  /** Fold soon, from an alarm (which keeps the object alive until it's done). */
+  /** Fold soon, from an alarm (which keeps the object alive until it's done). An alarm long
+   *  overdue is one Cloudflare gave up retrying: it never runs, so it's replaced. */
   private scheduleFold() {
     if (this.foldRun || this.env.R2_BRIDGE) return;
-    void this.ctx.storage.getAlarm().then((at) => (at === null ? this.ctx.storage.setAlarm(Math.max(Date.now() + 1000, this.foldRetryAt())) : undefined));
+    void this.ctx.storage.getAlarm().then((at) => (at === null || at < Date.now() - 60_000 ? this.ctx.storage.setAlarm(Math.max(Date.now() + 1000, this.foldRetryAt())) : undefined));
   }
 
   /** When the next automatic fold may start: each attempt that didn't commit doubles the wait
@@ -1126,7 +1127,7 @@ export class DbObject extends DurableObject<Env> {
     const pages = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM pages").one().n;
     const log = { rows: this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM ovlog").one().n, legacyEntries: this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM ovl").one().n };
     const layer = this.layer && { id: this.layer.id, pages: this.layer.pages, mb: +((this.layer.pages * PAGE) / 1e6).toFixed(1), at: new Date(this.layer.at).toISOString(), folding: !!this.foldRun };
-    return { db: this.db, base: this.base, segments: this.segments.map(({ db, base, firstPage, pages }) => ({ db, base, firstPage, pages })), prewarm: this.ctx.storage.kv.get("prewarm"), layer, overlayLog: log, sqlitePages: pages, sqliteMB: +((pages * PAGE) / 1e6).toFixed(1), databaseMB: +(this.sql.databaseSize / 1e6).toFixed(1), foldTry: this.ctx.storage.kv.get("foldTry"), engine: this.engine?.stats(), overlay: ov, sockets: this.ctx.getWebSockets().length, build: this.env.CF_VERSION_METADATA?.id };
+    return { db: this.db, base: this.base, segments: this.segments.map(({ db, base, firstPage, pages }) => ({ db, base, firstPage, pages })), prewarm: this.ctx.storage.kv.get("prewarm"), layer, overlayLog: log, sqlitePages: pages, sqliteMB: +((pages * PAGE) / 1e6).toFixed(1), databaseMB: +(this.sql.databaseSize / 1e6).toFixed(1), foldTry: this.ctx.storage.kv.get("foldTry"), alarm: await this.ctx.storage.getAlarm(), engine: this.engine?.stats(), overlay: ov, sockets: this.ctx.getWebSockets().length, build: this.env.CF_VERSION_METADATA?.id };
   }
 }
 
