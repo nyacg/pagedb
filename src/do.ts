@@ -11,6 +11,7 @@ import { DurableObject } from "cloudflare:workers";
 import { Engine, FAULT, OK, PAGE, type LayerTrees } from "./engine";
 import { encodeRecords, splitRecords, type OvRecord } from "./overlay-codec";
 import { verifyLease } from "./lease";
+import { CACHE_MAX, DB_MAX, PAGE_COST, evictPages, foldBackoffMs, type Range } from "./page-cache";
 
 export interface Env {
   DB: DurableObjectNamespace<DbObject>;
@@ -63,20 +64,16 @@ function blobStore(b: R2Bucket | Fetcher, bridge?: string, viaUrl?: string, toke
   };
 }
 
-/** Cloudflare's Cache API, or nothing (workerd opens a cache but throws on use). Probed once. */
-let cacheProbe: Promise<Cache | null> | undefined;
-function openCache(): Promise<Cache | null> {
-  cacheProbe ??= (async () => {
-    try {
-      if (typeof caches === "undefined") return null;
-      const c = await caches.open("pagedb");
-      await c.match("https://pagedb.cache/probe");
-      return c;
-    } catch {
-      return null;
-    }
-  })();
-  return cacheProbe;
+/** Cloudflare's Cache API, or nothing (workerd opens a cache but throws on use). */
+async function probeCache(): Promise<Cache | null> {
+  try {
+    if (typeof caches === "undefined") return null;
+    const c = await caches.open("pagedb");
+    await c.match("https://pagedb.cache/probe");
+    return c;
+  } catch {
+    return null;
+  }
 }
 
 const PAGES_PER_PART = 64;
@@ -166,6 +163,15 @@ export class DbObject extends DurableObject<Env> {
   private foldRun?: Promise<Record<string, unknown>>;
   private sqliteHits = 0;
   private salt = "";
+  /** A fold is writing pages past the current layer: they aren't stale. */
+  private building = false;
+  private pinnedFrom?: number;
+  /** Probed once per object, never shared between objects: a promise left pending by an object
+   *  that crashed can't settle, and would fail every later object in the isolate. */
+  private cacheProbe?: Promise<Cache | null>;
+  private openCache() {
+    return (this.cacheProbe ??= probeCache());
+  }
   /** The next start reads the manifest from R2, not the colo cache. */
   private freshManifest = false;
 
@@ -210,7 +216,7 @@ export class DbObject extends DurableObject<Env> {
     let manifest = this.ctx.storage.kv.get<string>(`manifest:${db}`);
     if (!manifest) {
       // The manifest is the one mutable object; the colo cache holds it briefly.
-      const cache = await openCache();
+      const cache = await this.openCache();
       const url = `https://pagedb.cache/db/${db}/manifest.json${this.salt ? `?s=${this.salt}` : ""}`;
       // (After a reset or remanifest, straight from R2: the cached copy may be the old one.)
       const hit = this.freshManifest ? undefined : await cache?.match(url);
@@ -255,13 +261,16 @@ export class DbObject extends DurableObject<Env> {
     engine.setRamBudget(Number(this.env.RAM_PAGES ?? 512)); // 512 = 32 MiB (a DO); GBs in a container
     this.loadLog(engine, db);
     this.engine = engine;
-    if (this.needsCompaction()) this.compactNow();
     this.db = db;
     this.base = m.base;
     this.segments = m.segments ?? [];
     this.baseChunkPages = m.chunkPages;
     this.baseDb = m.baseDb;
     this.basePages = m.pages;
+    this.pinnedFrom = m.pinnedFrom;
+    // Before anything else is written: an object at its storage limit can't even compact.
+    this.trim();
+    if (this.needsCompaction()) this.compactNow();
     if (engine.overlayStats().bytes > FOLD_BYTES) this.scheduleFold();
     // Pinned region: small tables + every tree's interior pages, contiguous at the end of the
     // base (and of each segment). With it resident, a query only ever faults leaves (one round).
@@ -302,7 +311,32 @@ export class DbObject extends DurableObject<Env> {
         this.ctx.storage.transactionSync(() => {
           for (const f of fs) f();
         });
+        // Still over after one slice: another once this turn's work is out.
+        if (this.trim()) this.persistLater(() => {});
       }, 0);
+  }
+
+  /** Cached pages that may go, in the order they should: layers no longer current (R2 has the
+   *  one that can still be read), the base, then segments. Never pinned pages, the current
+   *  layer (a fold needs all of it here), or pages a fold is writing. */
+  private evictable(): Range[] {
+    const segFirst = Math.min(Number.MAX_SAFE_INTEGER, ...this.segments.map((g) => g.firstPage));
+    const l = this.layer;
+    const stale: Range[] = l ? [[this.basePages, l.first], [l.first + l.pages, segFirst]] : [[this.basePages, segFirst]];
+    return [...(this.building ? [] : stale), [0, this.pinnedFrom ?? this.basePages], ...this.segments.map((g): Range => [g.firstPage, g.pinnedFrom])];
+  }
+
+  /** Evict one slice of the page cache if the database is over `max` bytes; true if it still is
+   *  (and evicting helped). A fold in progress may use the room it reserved. */
+  private trim(max = this.building ? DB_MAX : CACHE_MAX): boolean {
+    if (this.env.R2_BRIDGE || this.sql.databaseSize <= max) return false; // (a container has its own disk)
+    return evictPages(this.sql, this.evictable(), max) > 0 && this.sql.databaseSize > max;
+  }
+
+  /** Evict until `bytes` more fit under the storage limit; false if they can't. */
+  private async makeRoom(bytes: number): Promise<boolean> {
+    while (this.trim(DB_MAX - bytes)) await this.ctx.storage.sync();
+    return this.sql.databaseSize <= DB_MAX - bytes;
   }
 
   /** Fill the colo cache after the answer has gone out (puts would compete for connections). */
@@ -310,7 +344,7 @@ export class DbObject extends DurableObject<Env> {
     const puts = this.cachePuts.splice(0);
     if (!puts.length) return;
     void (async () => {
-      const cache = await openCache();
+      const cache = await this.openCache();
       if (!cache) return;
       for (const [url, buf, ttl] of puts) {
         await cache.put(url, new Response(buf, { headers: { "cache-control": ttl ? `public, max-age=${ttl}` : "public, max-age=31536000, immutable" } })).catch(() => {});
@@ -362,6 +396,7 @@ export class DbObject extends DurableObject<Env> {
     stats.pages += ids.length;
     stats.chunks += chunks.length;
     const wanted = new Set(ids);
+    if (persistNow) this.persistLater(() => {}); // (trims the cache afterwards)
     // Chunks not already on their way, in runs of neighbours within one part: a run is one
     // ranged GET (a big scan's pages arrive in a few large reads, not many small ones).
     const part = (c: number) => Math.floor(c / PAGES_PER_PART);
@@ -411,7 +446,7 @@ export class DbObject extends DurableObject<Env> {
     // (1 MiB chunks keep their original cache keys; other sizes are named by size too.)
     const cacheUrl = (c: number) => `https://pagedb.cache/${key}/${offsetOf(c)}${cp === PAGES_PER_CHUNK ? "" : `-${cp}`}${this.salt ? `?s=${this.salt}` : ""}`;
     const out = new Map<number, ArrayBuffer>();
-    const cache = await openCache();
+    const cache = await this.openCache();
     if (cache) {
       await Promise.all(
         run.map(async (c) => {
@@ -502,6 +537,7 @@ export class DbObject extends DurableObject<Env> {
     }
     if (st.ri >= st.ranges.length) st.finished = Date.now();
     this.ctx.storage.kv.put("prewarm", st);
+    this.trim();
     return !st.finished;
   }
 
@@ -751,10 +787,18 @@ export class DbObject extends DurableObject<Env> {
 
   // ---------------------------------------------------------------- folding (core/src/fold.rs)
 
-  /** Fold soon, from an alarm (which keeps the object alive until it's done). */
+  /** Fold soon, from an alarm (which keeps the object alive until it's done). An alarm long
+   *  overdue is one Cloudflare gave up retrying: it never runs, so it's replaced. */
   private scheduleFold() {
     if (this.foldRun || this.env.R2_BRIDGE) return;
-    void this.ctx.storage.getAlarm().then((at) => (at === null ? this.ctx.storage.setAlarm(Date.now() + 1000) : undefined));
+    void this.ctx.storage.getAlarm().then((at) => (at === null || at < Date.now() - 60_000 ? this.ctx.storage.setAlarm(Math.max(Date.now() + 1000, this.foldRetryAt())) : undefined));
+  }
+
+  /** When the next automatic fold may start: each attempt that didn't commit doubles the wait
+   *  (a fold rewrites the whole layer, so failing in a loop is what costs money). */
+  private foldRetryAt(): number {
+    const t = this.ctx.storage.kv.get<{ n: number; at: number }>("foldTry");
+    return t ? t.at + foldBackoffMs(t.n) : 0;
   }
 
   async alarm() {
@@ -764,10 +808,13 @@ export class DbObject extends DurableObject<Env> {
     if (!db) return;
     await this.ensure(db);
     if (this.engine!.overlayStats().bytes > FOLD_BYTES) {
+      const at = this.foldRetryAt();
+      if (at > Date.now()) return this.ctx.storage.setAlarm(at);
       try {
         console.log("fold", JSON.stringify(await this.fold()));
       } catch (e) {
         console.error("fold failed", String((e as Error).stack ?? e));
+        await this.ctx.storage.setAlarm(this.foldRetryAt());
       }
     }
   }
@@ -800,7 +847,17 @@ export class DbObject extends DurableObject<Env> {
     const gone = () => this.engine !== engine;
     const bucket = blobStore(this.env.BUCKET, this.env.R2_BRIDGE, this.env.R2_URL, this.env.R2_TOKEN);
     if (!bucket.put) return { folded: false, reason: "no R2 writes" };
+    // Counted before it starts, and durably: a fold that takes the object down with it (out of
+    // storage or memory) must still wait longer before the next try.
+    this.ctx.storage.kv.put("foldTry", { n: (this.ctx.storage.kv.get<{ n: number }>("foldTry")?.n ?? 0) + 1, at: t0 });
+    await this.ctx.storage.sync();
     try {
+      // Room for the whole new layer, and for the current one's pages that aren't here.
+      const cur = this.layer;
+      const have = cur ? this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM pages WHERE id >= ? AND id < ?", cur.first, cur.first + cur.pages).one().n : 0;
+      const need = Math.ceil(((cur?.pages ?? 0) * 1.1 + (cur?.pages ?? 0) - have + 512 + (before.bytes / PAGE) * 4) * PAGE_COST);
+      if (!(await this.makeRoom(need))) throw new Error(`fold: ${(need / 1e6).toFixed(0)} MB don't fit (database ${(this.sql.databaseSize / 1e6).toFixed(0)} MB)`);
+      if (gone()) return { folded: false, reason: "reset" };
       // 1. Every page of the current layer, straight into SQLite (more than RAM holds).
       await this.drive(() => engine.foldTouch(), stats, undefined, true);
       if (gone()) return { folded: false, reason: "reset" };
@@ -808,6 +865,7 @@ export class DbObject extends DurableObject<Env> {
       const old = this.layer;
       const first = Math.ceil(Math.max(this.basePages, old ? old.first + old.pages : 0) / PAGES_PER_PART) * PAGES_PER_PART;
       let built!: { pages: number; layer: LayerTrees };
+      this.building = true;
       await this.drive(() => engine.foldBuild(first), stats, (out) => (built = JSON.parse(Engine.text(out))), true);
       const meta: LayerMeta = {
         id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
@@ -846,6 +904,7 @@ export class DbObject extends DurableObject<Env> {
         committed = true;
         this.ctx.storage.transactionSync(() => {
           this.ctx.storage.kv.put(`layer:${db}`, meta);
+          this.ctx.storage.kv.delete("foldTry");
           this.sql.exec("DELETE FROM ovlog");
           this.sql.exec("DELETE FROM ovl");
           this.logRows = 0;
@@ -877,6 +936,8 @@ export class DbObject extends DurableObject<Env> {
       if (!gone()) engine.foldAbort();
       this.pendingLayer = undefined;
       throw e;
+    } finally {
+      this.building = false;
     }
   }
 
@@ -1066,7 +1127,7 @@ export class DbObject extends DurableObject<Env> {
     const pages = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM pages").one().n;
     const log = { rows: this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM ovlog").one().n, legacyEntries: this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM ovl").one().n };
     const layer = this.layer && { id: this.layer.id, pages: this.layer.pages, mb: +((this.layer.pages * PAGE) / 1e6).toFixed(1), at: new Date(this.layer.at).toISOString(), folding: !!this.foldRun };
-    return { db: this.db, base: this.base, segments: this.segments.map(({ db, base, firstPage, pages }) => ({ db, base, firstPage, pages })), prewarm: this.ctx.storage.kv.get("prewarm"), layer, overlayLog: log, sqlitePages: pages, sqliteMB: +((pages * PAGE) / 1e6).toFixed(1), engine: this.engine?.stats(), overlay: ov, sockets: this.ctx.getWebSockets().length, build: this.env.CF_VERSION_METADATA?.id };
+    return { db: this.db, base: this.base, segments: this.segments.map(({ db, base, firstPage, pages }) => ({ db, base, firstPage, pages })), prewarm: this.ctx.storage.kv.get("prewarm"), layer, overlayLog: log, sqlitePages: pages, sqliteMB: +((pages * PAGE) / 1e6).toFixed(1), databaseMB: +(this.sql.databaseSize / 1e6).toFixed(1), foldTry: this.ctx.storage.kv.get("foldTry"), alarm: await this.ctx.storage.getAlarm(), engine: this.engine?.stats(), overlay: ov, sockets: this.ctx.getWebSockets().length, build: this.env.CF_VERSION_METADATA?.id };
   }
 }
 

@@ -1,0 +1,7 @@
+{
+  "name": "page-cache-test",
+  "main": "worker.js",
+  "compatibility_date": "2026-09-01",
+  "durable_objects": { "bindings": [{ "name": "T", "class_name": "T" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["T"] }]
+}
